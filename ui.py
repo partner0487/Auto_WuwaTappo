@@ -67,6 +67,8 @@ class MainWindow:
         self.clicker = clicker
         self.last_msg = ""
         self.update_url = None
+        self.self_update = False     # 可以一鍵更新（打包版且新版有可驗證的下載檔）
+        self.on_install_update = None  # 由系統匣設定：下載並換成新版
         self._hidden_once = False
         self._user_moved = False  # 使用者拖動過視窗後就不再自動置中
         self.on_hide_first = None  # 第一次縮到右下角時呼叫（顯示提示）
@@ -106,10 +108,10 @@ class MainWindow:
         self.notice = tk.Frame(body, bg=NOTICE, padx=12, pady=8)
         self.notice_text = tk.Label(self.notice, bg=NOTICE, fg=TEXT, font=(FONT, 10))
         self.notice_text.pack(side="left")
-        link = tk.Label(self.notice, text="前往下載 ›", bg=NOTICE, fg=ACCENT, cursor="hand2",
+        self.notice_link = link = tk.Label(self.notice, text="前往下載 ›", bg=NOTICE, fg=ACCENT, cursor="hand2",
                         font=(FONT, 10, "bold"))
         link.pack(side="right")
-        link.bind("<Button-1>", lambda e: self._open_update())
+        link.bind("<Button-1>", lambda e: self._click_notice())
         self.notice_anchor = tk.Frame(body, bg=BG, height=14)
         self.notice_anchor.pack(fill="x")
 
@@ -317,32 +319,56 @@ class MainWindow:
                 self.on_hide_first()
 
     # ---- 更新 ----
-    def set_update(self, tag, url):
+    def set_update(self, tag, url, self_update=False):
         self.update_url = url
-        self.notice_text.config(text=f"有新版本 {tag} 可以下載")
+        self.self_update = self_update
+        self.notice_text.config(text=f"有新版本 {tag}" + ("" if self_update else " 可以下載"))
+        self.notice_link.config(text="立即更新 ›" if self_update else "前往下載 ›")
         self.notice.pack(fill="x", pady=(14, 0), before=self.notice_anchor)
 
-    def set_update_status(self, kind, tag=None):
-        """kind：checking / latest / new / fail。顯示在標題的版本號旁邊。"""
+    def set_update_status(self, kind, arg=None):
+        """kind：checking / latest / new / fail / downloading（arg=百分比）/ installing /
+        update_fail。顯示在標題的版本號旁邊（有新版時也同步更新提示列的連結）。"""
         self._upd_kind = kind
+        new_text = f"更新到 {arg} ›" if self.self_update else f"下載新版 {arg} ›"
         text, fg, font, cur = {
             "checking": ("檢查中…", MUTED, (FONT, 9), "arrow"),
             "latest": ("已是最新版 ✓", MUTED, (FONT, 9), "hand2"),
-            "new": (f"下載新版 {tag} ›", ACCENT, (FONT, 9, "bold underline"), "hand2"),
+            "new": (new_text, ACCENT, (FONT, 9, "bold underline"), "hand2"),
             "fail": ("檢查失敗，重試", BAD, (FONT, 9, "underline"), "hand2"),
+            "downloading": (f"下載中 {arg}%", ACCENT, (FONT, 9), "arrow"),
+            "installing": ("更新中，即將重新啟動…", ACCENT, (FONT, 9), "arrow"),
+            "update_fail": ("更新失敗，前往下載 ›", BAD, (FONT, 9, "underline"), "hand2"),
         }[kind]
         self.upd.config(text=text, fg=fg, font=font, cursor=cur)
+        link = {"downloading": f"下載中 {arg}%", "installing": "更新中…",
+                "update_fail": "前往下載 ›",
+                "new": "立即更新 ›" if self.self_update else "前往下載 ›"}.get(kind)
+        if link:
+            self.notice_link.config(text=link, cursor="arrow" if kind in (
+                "downloading", "installing") else "hand2")
 
     def _click_update(self):
-        if self._upd_kind == "checking":
+        kind = self._upd_kind
+        if kind in ("checking", "downloading", "installing"):
             return
-        if self._upd_kind == "new":
-            self._open_update()
+        if kind == "new":
+            self._click_notice()
+        elif kind == "update_fail":
+            self.open_update_page()
         elif self.on_check_update:
             self.set_update_status("checking")
             self.on_check_update()
 
-    def _open_update(self):
+    def _click_notice(self):
+        if self._upd_kind in ("downloading", "installing"):
+            return
+        if self.self_update and self._upd_kind != "update_fail" and self.on_install_update:
+            self.on_install_update()
+        else:
+            self.open_update_page()
+
+    def open_update_page(self):
         if self.update_url:
             import webbrowser
             webbrowser.open(self.update_url)

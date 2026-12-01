@@ -79,7 +79,7 @@ OCR_LANG_PREF = ["en-US", "en-GB", "en"]  # 依序嘗試，都沒有就用系統
 TIMER_RE = re.compile(r"(\d{1,2})\s*[:：.]\s*(\d{2})")
 
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 QUIT_EVENT_NAME = "Local\\AutoWuwaTappo.Quit"  # 新版啟動時用來通知舊版結束
 
 _log_to_file = False

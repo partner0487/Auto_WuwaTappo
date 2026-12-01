@@ -2,12 +2,11 @@
 
 右鍵選單：開啟視窗／立即檢查／開啟紀錄（視窗內的紀錄面板）／結束。雙擊圖示開啟視窗。
 啟動時若已有一份在執行（例如舊版），會先請它結束再接手。
-每天檢查一次 GitHub 上有沒有新版本（也可手動檢查），有的話提示（不會自動下載）。
+每天檢查一次 GitHub 上有沒有新版本（也可手動檢查），有的話提示；按「立即更新」才會下載並換成新版。
 打包成 exe 時會內嵌系統管理員權限需求（--uac-admin），開啟時跳一次 UAC。
 """
 import argparse
 import ctypes
-import json
 import os
 import queue
 import subprocess
@@ -15,20 +14,18 @@ import sys
 import threading
 import time
 import tkinter as tk
-import urllib.request
 from datetime import datetime
 
 import pystray
 from PIL import Image
 
 import auto_tappo as core
+import updater
 from clicker import Clicker
 from ui import MainWindow
 
 APP_NAME = "Wuwa Tappo 自動領寶箱"
 ICON_PATH = os.path.join(core.RES, "assets", "icon.png")
-REPO = "partner0487/Auto_WuwaTappo"
-UPDATE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 UPDATE_EVERY = 24 * 3600
 
 
@@ -40,24 +37,18 @@ def relaunch_as_admin():
     return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, arg, core.ROOT, 0) > 32
 
 
-def _ver(tag):
-    try:
-        return tuple(int(p) for p in tag.lstrip("vV").split("."))
-    except ValueError:
-        return ()
-
-
-def latest_release():
-    """回傳 (tag, 網頁網址)；失敗回 None。"""
-    req = urllib.request.Request(UPDATE_API, headers={
-        "Accept": "application/vnd.github+json", "User-Agent": "AutoWuwaTappo-update-check"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        data = json.load(r)
-    return data.get("tag_name", ""), data.get("html_url", f"https://github.com/{REPO}/releases")
+def _load_icon():
+    """先完整讀進記憶體：PIL 預設延遲讀檔，pystray 在其他執行緒用到時才讀，同時讀會出錯。"""
+    img = Image.open(ICON_PATH)
+    img.load()
+    return img
 
 
 class TrayApp:
-    def __init__(self):
+    def __init__(self, update_api=updater.API):
+        self.update_api = update_api
+        self.release = None         # 最新版資訊（有新版時）
+        self._installing = False
         self.tasks = queue.Queue()  # 其他執行緒要操作視窗時，丟進來由主執行緒執行
         self.update_now = threading.Event()  # 手動檢查更新
         self.root = tk.Tk()
@@ -69,13 +60,14 @@ class TrayApp:
             self.win.on_hide_first = lambda: self.icon.notify(
                 "已縮到右下角，程式持續執行。\n雙擊圖示可再開啟視窗，右鍵可結束。", APP_NAME)
             self.win.on_check_update = self.check_update_now
+            self.win.on_install_update = self.install_update
         except Exception as e:  # 視窗壞掉也要能繼續自動領取
             core.log(f"狀態視窗無法建立，僅以系統匣執行：{e!r}")
             self.win = None
             self.root.withdraw()
         self.status = "啟動中…"
         self.icon = pystray.Icon(
-            "AutoWuwaTappo", Image.open(ICON_PATH), APP_NAME,
+            "AutoWuwaTappo", _load_icon(), APP_NAME,
             menu=pystray.Menu(
                 pystray.MenuItem(APP_NAME, None, enabled=False),
                 pystray.MenuItem(lambda _: self.status, None, enabled=False),
@@ -165,14 +157,18 @@ class TrayApp:
             self.update_now.clear()
             self._ui(lambda: self.win.set_update_status("checking"))
             try:
-                tag, url = latest_release()
-                if _ver(tag) > _ver(core.VERSION):
+                info = updater.latest_release(self.update_api)
+                tag = info["tag"]
+                if updater.is_newer(tag):
+                    self.release = info
+                    easy = self.can_install(info)
                     if notified != tag:
-                        core.log(f"有新版本 {tag}：{url}")
-                        self.icon.notify(f"有新版本 {tag}，開啟視窗可前往下載。", APP_NAME)
+                        core.log(f"有新版本 {tag}：{info['page']}")
+                        self.icon.notify(f"有新版本 {tag}，開啟視窗可"
+                                         + ("一鍵更新。" if easy else "前往下載。"), APP_NAME)
                         notified = tag
-                    self._ui(lambda t=tag, u=url: (self.win.set_update(t, u),
-                                                   self.win.set_update_status("new", t)))
+                    self._ui(lambda t=tag, u=info["page"], e=easy: (
+                        self.win.set_update(t, u, e), self.win.set_update_status("new", t)))
                 else:
                     core.log(f"檢查更新：目前 v{core.VERSION} 已是最新版本")
                     self._ui(lambda: self.win.set_update_status("latest"))
@@ -193,6 +189,49 @@ class TrayApp:
             except Exception as e:
                 core.log(f"視窗工作失敗：{e!r}")
 
+    @staticmethod
+    def can_install(info):
+        return updater.can_self_update() and bool(info.get("asset") and info.get("sha256"))
+
+    def install_update(self):
+        """視窗的「立即更新」：背景下載、驗證，換成新版並重新啟動。"""
+        info = self.release
+        if not info or self._installing:
+            return
+        if not self.can_install(info):
+            if self.win:
+                self.win.open_update_page()
+            return
+        self._installing = True
+        threading.Thread(target=self._do_install, args=(info,), daemon=True).start()
+
+    def _do_install(self, info):
+        tag = info["tag"]
+        new = updater.exe_path() + ".new"
+        core.log(f"開始下載新版 {tag}")
+        last = [-1]
+
+        def progress(p):
+            pct = int(p * 100)
+            if pct != last[0]:
+                last[0] = pct
+                self._ui(lambda pct=pct: self.win.set_update_status("downloading", pct))
+        try:
+            updater.download(info, new, progress)
+            self._ui(lambda: self.win.set_update_status("installing"))
+            core.log(f"下載完成並通過驗證，更新到 {tag} 後重新啟動")
+            updater.install_and_launch(new)
+        except Exception as e:
+            core.log(f"自動更新失敗：{e}")
+            try:
+                os.remove(new)
+            except OSError:
+                pass
+            self._installing = False
+            self._ui(lambda: self.win.set_update_status("update_fail", tag))
+            return
+        core.stop_event.set()  # 新版啟動後會接手；這一份結束
+
     def poll(self):
         try:
             self._run_tasks()
@@ -211,8 +250,7 @@ class TrayApp:
         self.root.after(500, self.poll)
 
     def run(self):
-        self.icon.run_detached()
-        self.icon.visible = True
+        self.icon.run_detached()  # 預設會在自己的執行緒把圖示設為可見；這裡再設一次會兩邊同時讀圖而出錯
         self.worker_thread = threading.Thread(target=self.worker, daemon=True)
         self.worker_thread.start()
         threading.Thread(target=self.update_checker, daemon=True).start()
@@ -249,7 +287,17 @@ def main():
         return
     core._log_to_file = True
     core.take_over()  # 已有舊的一份在跑就先請它結束
-    TrayApp().run()
+    if core.FROZEN:
+        updater.cleanup_old()  # 剛由舊版更新過來的話，刪掉舊版檔案
+    api = updater.API
+    if "--update-api" in sys.argv:  # 測試用：改用其他更新來源
+        api = sys.argv[sys.argv.index("--update-api") + 1]
+    try:
+        TrayApp(api).run()
+    except Exception:  # 打包版的錯誤視窗只顯示一行，完整原因寫進紀錄
+        import traceback
+        core.log("程式終止：\n" + traceback.format_exc())
+        raise
 
 
 if __name__ == "__main__":
