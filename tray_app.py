@@ -130,8 +130,9 @@ class TrayApp:
                     None, "已經有一份在執行，或缺少寶箱模板。", APP_NAME, 0x30))
         except Exception as e:
             core.log(f"程式終止：{e!r}")
-            self.tasks.put(lambda: ctypes.windll.user32.MessageBoxW(
-                None, f"發生錯誤而停止：{e}", APP_NAME, 0x10))
+            msg = f"發生錯誤而停止：{e}"  # except 結束後 e 會被刪掉，先存成字串
+            self.tasks.put(lambda m=msg: ctypes.windll.user32.MessageBoxW(
+                None, m, APP_NAME, 0x10))
         core.stop_event.set()
 
     def check_update_now(self, *_):
@@ -171,19 +172,30 @@ class TrayApp:
                 if self.update_now.wait(1):
                     break
 
-    def poll(self):
+    def _run_tasks(self):
         while True:
             try:
                 self.tasks.get_nowait()()
             except queue.Empty:
                 break
-            except Exception:
-                pass
-        if core.stop_event.is_set() and not (self.worker_thread and self.worker_thread.is_alive()):
-            self.root.destroy()
-            return
-        if self.win:
-            self.win.refresh()
+            except Exception as e:
+                core.log(f"視窗工作失敗：{e!r}")
+
+    def poll(self):
+        try:
+            self._run_tasks()
+            if core.stop_event.is_set() and not (self.worker_thread
+                                                 and self.worker_thread.is_alive()):
+                self._run_tasks()  # worker 結束前最後丟進來的訊息框（如「已經有一份在執行」）
+                self.root.destroy()
+                return
+            if self.win:
+                self.win.refresh()
+            self._poll_failed = False
+        except Exception as e:  # 不能讓例外中斷輪詢，否則「結束」會關不掉
+            if not getattr(self, "_poll_failed", False):
+                core.log(f"視窗更新錯誤：{e!r}")
+                self._poll_failed = True
         self.root.after(500, self.poll)
 
     def run(self):

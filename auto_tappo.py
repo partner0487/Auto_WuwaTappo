@@ -97,8 +97,8 @@ def set_state(phase, detail="", until=None):
     state.update(phase=phase, detail=detail, until=until)
 
 
-def record_claim(method):
-    state["claims"] += 1
+def record_claim(method, n=1):
+    state["claims"] += n
     state["last_claim"] = time.time()
     state["last_method"] = method
 
@@ -162,6 +162,28 @@ def listen_quit():
     return ev
 
 
+_NON_RUN_MODES = {"status", "stop", "scan", "snap"}
+
+
+def _is_old_instance(p, my_start):
+    """psutil 程序 p 是否為比自己早啟動、正在自動領取的另一份（打包版或從原始碼執行）。
+    --selftest、status/stop 等一次性指令，以及比自己晚啟動的程序都不算。"""
+    name = (p.info.get("name") or "").lower()
+    cmd = [c.lower() for c in (p.info.get("cmdline") or [])]
+    started = p.info.get("create_time")
+    if "--selftest" in cmd or (started is not None and started >= my_start):
+        return False
+    if name == "autowuwatappo.exe":
+        return True
+    if name in ("python.exe", "pythonw.exe"):
+        scripts = {os.path.basename(c) for c in cmd}
+        if "tray_app.py" in scripts:
+            return True
+        if "auto_tappo.py" in scripts and not (_NON_RUN_MODES & set(cmd)):
+            return True
+    return False
+
+
 def take_over(timeout=10.0):
     """已有一份在執行時，請它結束（舊版不認得訊號就強制結束），讓這一份接手。"""
     if not is_running():
@@ -176,16 +198,23 @@ def take_over(timeout=10.0):
         import psutil
         me = psutil.Process()
         skip = {me.pid} | {p.pid for p in me.parents()}  # 打包版自己的啟動程序也叫這個名字
-        for p in psutil.process_iter(["name"]):
-            if (p.info["name"] or "").lower() == "autowuwatappo.exe" and p.pid not in skip:
-                try:
-                    p.kill()
-                    log(f"強制結束舊版（PID {p.pid}）")
-                except Exception as e:
-                    log(f"無法結束舊版（PID {p.pid}）：{e}")
-        end = time.time() + 5
-        while is_running() and time.time() < end:
-            time.sleep(0.3)
+        my_start = me.create_time()
+        killed = 0
+        for p in psutil.process_iter(["name", "cmdline", "create_time"]):
+            if p.pid in skip or not _is_old_instance(p, my_start):
+                continue
+            try:
+                p.kill()
+                killed += 1
+                log(f"強制結束舊版（PID {p.pid}）")
+            except Exception as e:
+                log(f"無法結束舊版（PID {p.pid}）：{e}")
+        if killed:
+            end = time.time() + 5
+            while is_running() and time.time() < end:
+                time.sleep(0.3)
+        else:
+            log("找不到可結束的舊版程序")
     win32event.ResetEvent(ev)
     win32api.CloseHandle(ev)
 
@@ -223,20 +252,32 @@ def window_dpi(hwnd):
 
 _wgc_ok = True        # 上次 WGC 是否成功（只在狀態改變時寫紀錄）
 _wgc_retry_at = 0.0   # WGC 失敗後，暫停到這個時間再試
+_wgc_borders = (False, None)  # 依序嘗試的 draw_border；成功過就只留那一個
 
 
 def grab_wgc(hwnd, timeout=3.0):
     """用 Windows Graphics Capture 只截桌寵視窗本身的內容（被其他視窗蓋住也截得到）。
-    透明處為黑色。失敗回傳 None。"""
-    box, done = {}, threading.Event()
-    for border in (False, None):  # 不畫黃框需 Win11；舊版 Windows 不支援就用預設
+    透明處為黑色。失敗回傳 None。
+
+    不畫黃框（draw_border=False）需 Win11；Win10 會在建立或開始擷取時出錯，
+    那就改用預設（None）重試，並記住可用的設定。"""
+    global _wgc_borders
+    err = None
+    for border in _wgc_borders:
         try:
-            cap = WindowsCapture(cursor_capture=False, draw_border=border, window_hwnd=hwnd)
-            break
-        except Exception:
-            cap = None
-    if cap is None:
-        return None
+            img = _grab_wgc_once(hwnd, border, timeout)
+        except Exception as e:
+            err = e
+            continue
+        if img is not None:
+            _wgc_borders = (border,)
+        return img
+    raise err
+
+
+def _grab_wgc_once(hwnd, border, timeout):
+    box, done = {}, threading.Event()
+    cap = WindowsCapture(cursor_capture=False, draw_border=border, window_hwnd=hwnd)
 
     @cap.event
     def on_frame_arrived(frame, control):
@@ -476,6 +517,7 @@ def covered_at(hwnd, x, y):
     w = win32gui.GetWindow(hwnd, win32con.GW_HWNDPREV)
     while w:
         if (win32gui.IsWindowVisible(w) and not win32gui.IsIconic(w) and not _cloaked(w)
+                and not _click_through(w)
                 and win32process.GetWindowThreadProcessId(w)[1] != pid):
             l, t, r, b = win32gui.GetWindowRect(w)
             if l <= x < r and t <= y < b and r - l > 1 and b - t > 1:
@@ -561,6 +603,24 @@ def _cloaked(hwnd):
     val = ctypes.c_int(0)
     ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(val), 4)  # DWMWA_CLOAKED
     return val.value != 0
+
+
+def _click_through(hwnd):
+    """滑鼠會穿透的視窗（NVIDIA／Discord／Steam 等透明覆蓋層）：
+    有 WS_EX_TRANSPARENT，或是 alpha 為 0 的 layered 視窗。這種視窗不會擋到點擊。"""
+    try:
+        ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    except Exception:
+        return False
+    if ex & win32con.WS_EX_TRANSPARENT:
+        return True
+    if ex & win32con.WS_EX_LAYERED:
+        alpha, flags = ctypes.c_ubyte(255), ctypes.c_uint(0)
+        if ctypes.windll.user32.GetLayeredWindowAttributes(
+                hwnd, None, ctypes.byref(alpha), ctypes.byref(flags)) \
+                and flags.value & 0x2 and alpha.value == 0:  # LWA_ALPHA
+            return True
+    return False
 
 
 def _move_cursor(pos, tries=5):
@@ -659,7 +719,7 @@ def cmd_run(args):
     quit_ev = listen_quit()  # noqa: F841  保留 handle 直到結束
     log(f"開始自動領取 v{VERSION}" + ("（dry run，不點擊）" if args.dry else "") + f"（PID {os.getpid()}）")
     hwnd, stuck = None, 0
-    pending_click = False   # 用滑鼠點過，下一輪寶箱不見才算領到
+    pending_click = 0       # 用滑鼠點擊時的寶箱數；下一輪寶箱變少且出現倒數才算領到
     deferred = None         # 因全螢幕程式而暫緩點擊時，記錄是哪個程式（只記一次紀錄）
     # 背景點擊連續失敗次數／暫停背景點擊到何時／是否已記過失敗
     bg_tries, bg_pause_until, bg_warned = 0, 0, False
@@ -677,9 +737,12 @@ def cmd_run(args):
                         break
                     continue
             chests, timers = scan(hwnd, args.threshold)
-            if pending_click and not chests:
-                record_claim("滑鼠點擊")
-            pending_click = False
+            # 寶箱點了會變回倒數泡泡；沒有 OCR 時讀不到倒數，只看寶箱數
+            if pending_click and len(chests) < pending_click \
+                    and (timers or get_ocr_engine() is None):
+                record_claim("滑鼠點擊", pending_click - len(chests))
+                stuck = 0
+            pending_click = 0
 
             if chests:
                 waiting_since = None
@@ -689,9 +752,9 @@ def cmd_run(args):
                     if nap(2):
                         break
                     after, _ = scan(hwnd, args.threshold)
-                    if not after:
+                    if len(after) < len(chests):  # 同時有多個寶箱時，少了就算這次點到
                         log(f"寶箱 x{len(chests)}，背景點擊 ({x}, {y}) 成功（{name} {score:.2f}）")
-                        record_claim("背景點擊")
+                        record_claim("背景點擊", len(chests) - len(after))
                         stuck, deferred, bg_tries = 0, None, 0
                         continue
                     bg_tries += 1
@@ -736,12 +799,13 @@ def cmd_run(args):
                     if nap(args.poll):
                         break
                     continue
-                pending_click = True
+                pending_click = len(chests)
                 if nap(2):  # 等泡泡切換成倒數
                     break
                 stuck += 1
                 if stuck >= 3:  # 連點 3 次寶箱都還在，多半是點擊被擋（沒有系統管理員權限）
                     log("連續點擊後寶箱仍在，點擊可能被擋；60 秒後再試")
+                    pending_click = 0  # 等太久，之後寶箱不見也可能是使用者自己領的
                     if nap(60):
                         break
                     stuck = 0
@@ -787,7 +851,7 @@ def cmd_run(args):
         except Exception as e:  # 截圖偶發失敗（鎖定畫面、切換螢幕等）不中斷
             log(f"錯誤：{e}")
             set_state("error", str(e)[:60])
-            hwnd = None
+            hwnd, pending_click = None, 0
             if nap(args.interval):
                 break
     if os.path.exists(STOP_FILE):
@@ -813,7 +877,7 @@ def cmd_stop():
 def cmd_status():
     print("執行中" if is_running() else "沒有在執行")
     if os.path.exists(LOG_FILE):
-        with open(LOG_FILE, encoding="utf-8") as f:
+        with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
             lines = f.readlines()[-8:]
         print(f"--- 最近紀錄（{LOG_FILE}）---")
         print("".join(lines), end="")

@@ -67,6 +67,7 @@ class MainWindow:
         self.last_msg = ""
         self.update_url = None
         self._hidden_once = False
+        self._user_moved = False  # 使用者拖動過視窗後就不再自動置中
         self.on_hide_first = None  # 第一次縮到右下角時呼叫（顯示提示）
 
         root.title("Wuwa Tappo 自動領寶箱")
@@ -173,10 +174,10 @@ class MainWindow:
         self._log_pending.append(line)
 
     def _load_log_file(self, n=80):
-        try:
-            with open(core.LOG_FILE, encoding="utf-8") as f:
+        try:  # 紀錄檔有壞掉的位元組也不能讓整個視窗建不起來
+            with open(core.LOG_FILE, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()[-n:]
-        except OSError:
+        except (OSError, ValueError):
             return
         self._log_pending.extend(l.rstrip("\n") for l in lines if l.strip())
 
@@ -256,16 +257,18 @@ class MainWindow:
         self._placed, self._size = (x, y), (w, h)
 
     def _keep_anchored(self):
-        """大小隨狀態變化時，維持置中（使用者自己拖動過就不動）。"""
+        """大小隨狀態變化時，維持置中（使用者自己拖動過就不動，隱藏到系統匣後也不動）。"""
         self.root.update_idletasks()
+        if self.root.winfo_ismapped() and not self._user_moved \
+                and (self.root.winfo_x(), self.root.winfo_y()) != self._placed:
+            self._user_moved = True  # 只在視窗顯示時判斷；隱藏時的座標不可靠
         size = (self.root.winfo_reqwidth(), self.root.winfo_reqheight())
         if size == self._size:
             return
-        if (self.root.winfo_x(), self.root.winfo_y()) == self._placed \
-                or not self.root.winfo_ismapped():
-            self._place_center()
-        else:
+        if self._user_moved:
             self._size = size
+        else:
+            self._place_center()
 
     # ---- 顯示／隱藏 ----
     def show(self):
