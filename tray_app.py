@@ -22,6 +22,7 @@ import pystray
 from PIL import Image
 
 import auto_tappo as core
+from clicker import Clicker
 from ui import MainWindow
 
 APP_NAME = "Wuwa Tappo 自動領寶箱"
@@ -60,8 +61,11 @@ class TrayApp:
         self.tasks = queue.Queue()  # 其他執行緒要操作視窗時，丟進來由主執行緒執行
         self.update_now = threading.Event()  # 手動檢查更新
         self.root = tk.Tk()
+        self.clicker = Clicker()
+        self.clicker.on_change = self.on_clicker_change
         try:
-            self.win = MainWindow(self.root, ICON_PATH, self.check_now, self.open_log, self.quit)
+            self.win = MainWindow(self.root, ICON_PATH, self.check_now, self.open_log, self.quit,
+                                  self.clicker)
             self.win.on_hide_first = lambda: self.icon.notify(
                 "已縮到右下角，程式持續執行。\n雙擊圖示可再開啟視窗，右鍵可結束。", APP_NAME)
             self.win.on_check_update = self.check_update_now
@@ -79,6 +83,8 @@ class TrayApp:
                 pystray.MenuItem("開啟視窗", lambda *_: self.tasks.put(self.show_window),
                                  default=True),  # 左鍵雙擊
                 pystray.MenuItem("立即檢查", self.check_now),
+                pystray.MenuItem("連點（F6）" if self.clicker.hotkey_ok else "連點",
+                                 self.clicker.toggle, checked=lambda _: self.clicker.enabled),
                 pystray.MenuItem("開啟紀錄", lambda *_: self.tasks.put(self.show_log)),
                 pystray.MenuItem("檢查更新", self.check_update_now),
                 pystray.Menu.SEPARATOR,
@@ -93,6 +99,12 @@ class TrayApp:
             self.win.last_msg = msg
             self.win.add_log(f"[{datetime.now():%m-%d %H:%M:%S}] {msg}")
         self.icon.title = f"{APP_NAME}\n{msg}"[:127]  # Windows tooltip 上限 127 字
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+
+    def on_clicker_change(self):
         try:
             self.icon.update_menu()
         except Exception:

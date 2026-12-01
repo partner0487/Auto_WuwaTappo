@@ -79,13 +79,15 @@ OCR_LANG_PREF = ["en-US", "en-GB", "en"]  # 依序嘗試，都沒有就用系統
 TIMER_RE = re.compile(r"(\d{1,2})\s*[:：.]\s*(\d{2})")
 
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 QUIT_EVENT_NAME = "Local\\AutoWuwaTappo.Quit"  # 新版啟動時用來通知舊版結束
 
 _log_to_file = False
 stop_event = threading.Event()  # 系統匣「結束」
 wake_event = threading.Event()  # 系統匣「立即檢查」
 log_listeners = []  # 每筆紀錄都會呼叫 fn(msg)，系統匣用來更新狀態
+mouse_lock = threading.Lock()  # 用滑鼠點寶箱時持有，連點器這時先停
+_ocr_lock = threading.Lock()   # 領寶箱與連點器（讀計數）共用 OCR 引擎
 
 # 給視窗顯示用的狀態。phase：starting / countdown / waiting / deferred / nopet / nobubble / error
 # until：countdown 時為下一個寶箱出現的時間（epoch 秒）
@@ -475,7 +477,8 @@ def ocr_text(gray):
     async def run():
         return await engine.recognize_async(bmp)
 
-    return asyncio.run(run()).text
+    with _ocr_lock:
+        return asyncio.run(run()).text
 
 
 def read_timer(crop, region):
@@ -665,6 +668,11 @@ def bg_click(hwnd, x, y):
 
 def click(x, y):
     """點擊螢幕座標 (x, y)，點完把滑鼠移回原位。滑鼠移不過去就不點，回傳 False。"""
+    with mouse_lock:
+        return _click(x, y)
+
+
+def _click(x, y):
     old = win32api.GetCursorPos()
     try:
         _move_cursor((x - 2, y - 2), tries=1)

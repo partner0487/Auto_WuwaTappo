@@ -62,8 +62,9 @@ def _card(parent, **kw):
 
 
 class MainWindow:
-    def __init__(self, root, icon_path, on_check, on_log, on_quit):
+    def __init__(self, root, icon_path, on_check, on_log, on_quit, clicker=None):
         self.root = root
+        self.clicker = clicker
         self.last_msg = ""
         self.update_url = None
         self._hidden_once = False
@@ -130,6 +131,36 @@ class MainWindow:
         stats.columnconfigure((0, 1), weight=1, uniform="s")
         self.claims, self.claims_sub = self._stat(stats, 0, "本次啟動後已領取")
         self.last, self.last_sub = self._stat(stats, 1, "上次領取")
+
+        # 連點器
+        if clicker:
+            cc = _card(body, padx=14, pady=10)
+            cc.pack(fill="x", pady=(0, 12))
+            row = tk.Frame(cc, bg=CARD)
+            row.pack(fill="x")
+            left = tk.Frame(row, bg=CARD)
+            left.pack(side="left", fill="x", expand=True)
+            name = "連點器（F6 開關）" if clicker.hotkey_ok else "連點器"
+            tk.Label(left, text=name, bg=CARD, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w")
+            self.click_status = tk.Label(left, bg=CARD, fg=MUTED, font=(FONT, 9),
+                                         wraplength=210, justify="left")
+            self.click_status.pack(anchor="w")
+            self.click_btn = _button(row, "開始連點", clicker.toggle)
+            self.click_btn.pack(side="right", anchor="n")
+            speed = tk.Frame(cc, bg=CARD)
+            speed.pack(fill="x", pady=(8, 0))
+            tk.Label(speed, text="速度", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+            for text, d in (("−", -1), ("＋", 1)):
+                b = _button(speed, text, lambda d=d: (clicker.step_cps(d), self.refresh()))
+                b.config(padx=8, pady=0)
+                b.pack(side="left", padx=(8, 0) if d < 0 else (0, 0))
+                if d < 0:
+                    self.cps_lbl = tk.Label(speed, bg=CARD, fg=TEXT, width=8,
+                                            font=(FONT, 10, "bold"))
+                    self.cps_lbl.pack(side="left")
+            tk.Label(cc, text="不會點到桌面。全螢幕遊戲中自動暫停；視窗化遊戲請先關閉",
+                     bg=CARD, fg=MUTED, font=(FONT, 8), wraplength=320,
+                     justify="left").pack(anchor="w", pady=(6, 0))
 
         # 按鈕
         btns = tk.Frame(body, bg=BG)
@@ -337,6 +368,15 @@ class MainWindow:
         else:
             self.last.config(text="—")
             self.last_sub.config(text=" ")
+        if self.clicker:
+            ck = self.clicker
+            self.click_btn.config(text="停止連點" if ck.enabled else "開始連點")
+            self.cps_lbl.config(text=f"每秒 {ck.cps} 下")
+            info = ck.status
+            if ck.sent:
+                info += f"　・　本次已點 {ck.sent} 下"
+            self.click_status.config(text=info, fg=BAD if ck.status.startswith("已停止")
+                                     else ACCENT if ck.status == "連點中" else MUTED)
         self._flush_log()
         if hasattr(self, "_placed"):
             self._keep_anchored()
