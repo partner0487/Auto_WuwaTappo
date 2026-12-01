@@ -39,6 +39,11 @@ PHASE_TITLE = {
 }
 
 
+def _clip(text, n):
+    """超過 n 個字就截斷加「…」，避免標籤變寬或換行。"""
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
 def _button(parent, text, cmd, primary=False):
     bg, fg, hover = (ACCENT, "white", ACCENT_HOVER) if primary else (CARD, TEXT, "#F3EBDD")
     b = tk.Label(parent, text=text, bg=bg, fg=fg, font=(FONT, 10, "bold" if primary else "normal"),
@@ -144,9 +149,12 @@ class MainWindow:
             left.pack(side="left", fill="x", expand=True)
             name = "連點器（F6 開關）" if clicker.hotkey_ok else "連點器"
             tk.Label(left, text=name, bg=CARD, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w")
-            self.click_status = tk.Label(left, bg=CARD, fg=MUTED, font=(FONT, 9),
-                                         wraplength=210, justify="left")
+            # 狀態與點擊數各佔一行、不自動換行，視窗大小不會跟著數字變動
+            self.click_status = tk.Label(left, bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w")
             self.click_status.pack(anchor="w")
+            self.click_count = tk.Label(left, text=" ", bg=CARD, fg=MUTED, font=(FONT, 9),
+                                        anchor="w")
+            self.click_count.pack(anchor="w")
             self.click_btn = _button(row, "開始連點", clicker.toggle)
             self.click_btn.pack(side="right", anchor="n")
             speed = tk.Frame(cc, bg=CARD)
@@ -398,11 +406,10 @@ class MainWindow:
             ck = self.clicker
             self.click_btn.config(text="停止連點" if ck.enabled else "開始連點")
             self.cps_lbl.config(text=f"每秒 {ck.cps} 下")
-            info = ck.status
-            if ck.sent:
-                info += f"　・　本次已點 {ck.sent} 下"
-            self.click_status.config(text=info, fg=BAD if ck.status.startswith("已停止")
+            self.click_status.config(text=_clip(ck.status, 16),
+                                     fg=BAD if ck.status.startswith("已停止")
                                      else ACCENT if ck.status == "連點中" else MUTED)
+            self.click_count.config(text=f"本次已點 {ck.sent:,} 下" if ck.sent else " ")
         self._flush_log()
         if hasattr(self, "_placed"):
             self._keep_anchored()
